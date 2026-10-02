@@ -966,9 +966,16 @@ RCLONE_CONFIG="$HOME/.config/rclone/rclone.conf"
 AUTH_MARKER="$STATE/protonsync-auth-remediation.marker"
 failed=0
 
+# A watcher that was deliberately disabled (e.g. a share that is no longer
+# shared with this account) is retired, not broken: never flag or restart it.
+unit_retired() {
+    ! systemctl --user is-enabled --quiet "$1" 2>/dev/null
+}
+
 for unit_file in "$UNITS"/protonsync-upload-watch*.service "$UNITS"/protonsync-event-watch*.service; do
     [[ -f "$unit_file" ]] || continue
     unit="$(basename "$unit_file")"
+    unit_retired "$unit" && continue
     if ! systemctl --user is-active --quiet "$unit"; then
         printf 'ERROR: %s is not active\n' "$unit"
         failed=1
@@ -1017,8 +1024,13 @@ fi
 now=$(date +%s)
 found_health=0
 status_unhealthy=0
+unhealthy_units=()
 for file in "$STATE"/protonsync-upload-health*.json "$STATE"/protonsync-event-health*.json; do
     [[ -f "$file" ]] || continue
+    # protonsync-upload-health<sfx>.json -> protonsync-upload-watch<sfx>.service
+    base="$(basename "$file" .json)"
+    owner_unit="${base/-health/-watch}.service"
+    unit_retired "$owner_unit" && continue
     found_health=1
     modified=$(stat -c %Y "$file")
     status=$(python3 - "$file" <<'PY'
@@ -1049,6 +1061,7 @@ PY
             printf 'ERROR: unhealthy status %s in %s\n' "$status" "$file"
             failed=1
             status_unhealthy=1
+            unhealthy_units+=("$owner_unit")
             ;;
     esac
 done
@@ -1065,11 +1078,14 @@ fi
 # file has reported a non-ok status continuously for more than 20 minutes,
 # clear the cached Proton session tokens (falls back to the stored
 # username+password on next login) and restart the watchers.
-# Rate-limited to once per hour so a genuinely wrong stored password
-# doesn't cause a restart loop hammering Proton's login endpoint.
+# Backs off exponentially (1h, 2h, 4h ... capped at 24h) while the problem
+# persists: every remediation is a fresh login, and on an account shared by
+# several PCs an hourly relogin loop is itself what triggers Proton's 429
+# rate limit. Only the watchers that are actually unhealthy are restarted.
 UNHEALTHY_SINCE="$STATE/protonsync-unhealthy-since.marker"
+REMEDIATION_COUNT="$STATE/protonsync-auth-remediation.count"
 if [[ "$status_unhealthy" == 0 ]]; then
-    rm -f "$UNHEALTHY_SINCE"
+    rm -f "$UNHEALTHY_SINCE" "$REMEDIATION_COUNT"
 fi
 if [[ "$status_unhealthy" == 1 ]]; then
     [[ -f "$UNHEALTHY_SINCE" ]] || echo "$now" >"$UNHEALTHY_SINCE"
@@ -1079,11 +1095,20 @@ unhealthy_since=0
 if [[ "$status_unhealthy" == 1 && -f "$RCLONE_CONFIG" && "$unhealthy_since" != 0 && $(( now - unhealthy_since )) -gt 1200 ]]; then
     last_attempt=0
     [[ -f "$AUTH_MARKER" ]] && last_attempt=$(cat "$AUTH_MARKER" 2>/dev/null || echo 0)
-    if (( now - last_attempt > 3600 )); then
-        printf 'REMEDIATION: status unhealthy for over 20 min; clearing cached Proton session and restarting watchers\n'
+    attempts=0
+    [[ -f "$REMEDIATION_COUNT" ]] && attempts=$(cat "$REMEDIATION_COUNT" 2>/dev/null || echo 0)
+    backoff=3600
+    for (( i = 0; i < attempts && backoff < 86400; i++ )); do backoff=$(( backoff * 2 )); done
+    (( backoff > 86400 )) && backoff=86400
+    if (( now - last_attempt > backoff )); then
+        printf 'REMEDIATION: status unhealthy for over 20 min; clearing cached Proton session and restarting %s (attempt %s, next in %sh)\n' \
+            "${unhealthy_units[*]}" "$(( attempts + 1 ))" "$(( backoff * 2 > 86400 ? 24 : backoff * 2 / 3600 ))"
         mkdir -p "$STATE"
         echo "$now" >"$AUTH_MARKER"
+        echo "$(( attempts + 1 ))" >"$REMEDIATION_COUNT"
         cp -a "$RCLONE_CONFIG" "$RCLONE_CONFIG.bak-$(date +%Y%m%d-%H%M%S)"
+        # Keep only the five newest backups.
+        ls -1t "$RCLONE_CONFIG".bak-* 2>/dev/null | tail -n +6 | xargs -r -d '\n' rm -f --
         python3 - "$RCLONE_CONFIG" <<'PY'
 import re
 import sys
@@ -1124,12 +1149,11 @@ for start, end in protondrive_ranges:
 
 open(path, "w", encoding="utf-8").writelines(lines)
 PY
-        for unit_file in "$UNITS"/protonsync-upload-watch*.service "$UNITS"/protonsync-event-watch*.service; do
-            [[ -f "$unit_file" ]] || continue
-            systemctl --user restart "$(basename "$unit_file")" 2>/dev/null || true
+        for unit in $(printf '%s\n' "${unhealthy_units[@]}" | sort -u); do
+            systemctl --user restart "$unit" 2>/dev/null || true
         done
         command -v notify-send >/dev/null 2>&1 &&
-            notify-send "protonsync" "Persistent error detected - Proton login refreshed automatically" 2>/dev/null || true
+            notify-send "protonsync" "Vedvarende feil oppdaget - fornyet Proton-innlogging automatisk" 2>/dev/null || true
     fi
 fi
 

@@ -2,6 +2,7 @@ package proton_api_bridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"time"
@@ -29,6 +30,9 @@ type DriveEventBatch struct {
 	// this batch, persist EventID and immediately poll again.
 	More    bool
 	Changes []DriveEventChange
+	// Skipped counts changes dropped because an ancestor of the link no
+	// longer exists, so its path could not be resolved.
+	Skipped int
 }
 
 // eventPageRequestTimeout bounds the single HTTP request for one event page,
@@ -162,6 +166,16 @@ func (r *eventResolver) linkPath(ctx context.Context, link *proton.Link, memo bo
 	return p, nil
 }
 
+// isLinkNotFound reports whether err is Proton's "File or folder not found"
+// (HTTP 422, code 2501) or a plain 404 for a link lookup.
+func isLinkNotFound(err error) bool {
+	var apiErr *proton.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.Status == 404 || (apiErr.Status == 422 && apiErr.Code == 2501)
+}
+
 // GetShareEvents returns one page of decrypted changes after eventID for the
 // selected share. Batch.More reports whether further pages follow.
 func (protonDrive *ProtonDrive) GetShareEvents(ctx context.Context, eventID string) (*DriveEventBatch, error) {
@@ -202,6 +216,16 @@ func (protonDrive *ProtonDrive) GetShareEvents(ctx context.Context, eventID stri
 		protonDrive.removeLinkIDFromCache(change.LinkID, true)
 		change.Path, err = resolver.linkPath(ctx, &event.Link, false)
 		if err != nil {
+			if isLinkNotFound(err) {
+				// An ancestor was deleted or moved away after this event was
+				// recorded, so the path can never be resolved. Failing the
+				// page would retry it forever and wedge the stream; drop just
+				// this change instead. It is never turned into a local delete
+				// or move - the drift/nightly pass fetches anything that now
+				// lives elsewhere.
+				batch.Skipped++
+				continue
+			}
 			return nil, err
 		}
 		batch.Changes = append(batch.Changes, change)

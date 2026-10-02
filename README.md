@@ -156,6 +156,46 @@ rm "$u" && mv "$u.locked" "$u" && systemctl --user daemon-reload \
   && systemctl --user start protonsync-bisync.service  # (masked by default; add -<folder> suffix on sync-everything installs)
 ```
 
+## Nightly reconcile (optional)
+
+`protonsync-nightly` is a full two-way "newest file wins" pass over every
+enabled protonsync folder, meant to run once a night behind the watchers. It
+never deletes or moves anything: it downloads files that are newer in the
+cloud, and uploads files that are newer locally *and* changed since the last
+successful run (so an old local file that someone deleted or moved in the
+cloud is not brought back). Try it with `--dry-run` first.
+
+```bash
+install -m 0755 protonsync-nightly ~/.local/bin/
+cat > ~/.config/systemd/user/protonsync-nightly.service <<'EOF'
+[Unit]
+Description=Nightly two-way newest-wins reconcile for all protonsync folders (never deletes)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/protonsync-nightly
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=infinity
+EOF
+cat > ~/.config/systemd/user/protonsync-nightly.timer <<'EOF'
+[Unit]
+Description=Run protonsync nightly reconcile at 00:00
+
+[Timer]
+OnCalendar=*-*-* 00:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl --user daemon-reload && systemctl --user enable --now protonsync-nightly.timer
+```
+
+Log: `~/.local/state/protonsync-nightly.log`. On several PCs sharing one Proton
+account, give each PC a different `OnCalendar` time.
+
 ## Build from source
 
 The binary is a patched rclone that adds Proton "Shared with me" support and the

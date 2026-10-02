@@ -27,6 +27,9 @@ type EventBatch struct {
 	Refresh bool
 	More    bool
 	Changes []EventChange
+	// Skipped counts changes whose path could not be resolved because an
+	// ancestor no longer exists; they were dropped, not applied.
+	Skipped int
 }
 
 // LatestEventID returns the current event anchor for this Proton share.
@@ -61,6 +64,7 @@ func (f *Fs) PollEvents(ctx context.Context, eventID string) (*EventBatch, error
 		Refresh: source.Refresh,
 		More:    source.More,
 		Changes: make([]EventChange, 0, len(source.Changes)),
+		Skipped: source.Skipped,
 	}
 	if batch.Refresh {
 		return batch, nil

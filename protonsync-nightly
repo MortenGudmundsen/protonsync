@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# protonsync nightly reconcile: a full two-way "newest file wins" pass behind
+# the event/upload watchers, for every protonsync instance on this machine.
+#
+# Safety rules (never relax these):
+#   * NOTHING is ever deleted or moved - neither locally nor in the cloud.
+#     Only "rclone copy" is used, never sync/bisync/move/delete.
+#   * Download: cloud -> local, only when the cloud copy is newer (--update).
+#   * Upload: local -> cloud, only when the local copy is newer (--update) AND
+#     the local file changed since the last successful nightly run
+#     (--max-age). A local file that is old and missing in the cloud was
+#     almost always deleted or moved there on purpose by someone else, so it
+#     is NOT resurrected.
+#
+# Usage: protonsync-nightly [--dry-run]
+set -u
+
+RCLONE="$HOME/.local/bin/protonsync-rclone"
+BIN_DIR="$HOME/.local/bin"
+STATE="$HOME/.local/state"
+LOCK_FILE="$HOME/.cache/protonsync/proton-drive-api.lock"
+LOG_FILE="$STATE/protonsync-nightly.log"
+HEALTH_FILE="$STATE/protonsync-nightly-health.json"
+LAST_OK="$STATE/protonsync-nightly-last-ok"
+TPSLIMIT="${NIGHTLY_TPSLIMIT:-4}"
+TIME_BUDGET="${NIGHTLY_TIME_BUDGET:-10800}"   # per direction per instance (3h)
+DRY=()
+[[ "${1:-}" == "--dry-run" ]] && DRY=(--dry-run)
+
+mkdir -p "$STATE" "$(dirname "$LOCK_FILE")"
+
+# Same DNS gate as the drift pull: a resume-triggered start can race the network.
+for _ in $(seq 1 24); do
+    getent hosts drive-api.proton.me >/dev/null 2>&1 && break
+    sleep 5
+done
+
+started="$(date --iso-8601=seconds)"
+start_epoch="$(date +%s)"
+
+# Upload window: everything changed since the last successful run, plus a
+# 2h margin. First run (or after a long gap) falls back to 26h.
+max_age=$(( 26 * 3600 ))
+if [[ -f "$LAST_OK" ]]; then
+    last=$(cat "$LAST_OK" 2>/dev/null || echo 0)
+    since=$(( start_epoch - last + 2 * 3600 ))
+    (( since > max_age )) && max_age=$since
+fi
+
+PRIO=(nice -n 19)
+command -v ionice >/dev/null 2>&1 && PRIO+=(ionice -c 3)
+
+COMMON=(--use-server-modtime --update --transfers 2 --checkers 4
+        --tpslimit "$TPSLIMIT" --tpslimit-burst 1 --retries 1
+        --low-level-retries 10 --stats-one-line --stats 10m --log-level INFO)
+
+total_down=0; total_up=0; total_err=0; worst=0
+
+run_copy() {  # label src dst [extra args...]
+    local label="$1" src="$2" dst="$3"; shift 3
+    local run_log; run_log="$(mktemp)"
+    flock -w 7200 "$LOCK_FILE" timeout --kill-after=30s "$TIME_BUDGET" \
+        "${PRIO[@]}" "$RCLONE" copy "$src" "$dst" "${COMMON[@]}" "${DRY[@]}" \
+        "$@" --log-file "$run_log"
+    local status=$?
+    local n err
+    if [[ ${#DRY[@]} -gt 0 ]]; then
+        n="$(grep -c 'Skipped copy as --dry-run is set' "$run_log" || true)"
+    else
+        n="$(grep -c ': Copied (' "$run_log" || true)"
+    fi
+    err="$(grep -c ' ERROR *: ' "$run_log" || true)"
+    { printf -- '--- %s (exit %s, files %s, errors %s)\n' "$label" "$status" "${n:-0}" "${err:-0}"
+      grep -E 'Copied \(|dry-run is set|ERROR' "$run_log"; } >>"$LOG_FILE"
+    rm -f "$run_log"
+    RUN_N=${n:-0}; RUN_ERR=${err:-0}
+    (( status > worst )) && worst=$status
+    return 0
+}
+
+printf '=== nightly %s%s (upload window %sh) ===\n' "$started" \
+    "${DRY:+ DRY-RUN}" "$(( max_age / 3600 ))" >>"$LOG_FILE"
+
+for ev in "$BIN_DIR"/protonsync-event-watch*; do
+    [[ -f "$ev" ]] || continue
+    sfx="$(basename "$ev")"; sfx="${sfx#protonsync-event-watch}"
+    # Only instances whose watcher is enabled (a retired share stays retired).
+    systemctl --user is-enabled --quiet "protonsync-event-watch$sfx.service" 2>/dev/null || continue
+    remote="$(sed -nE 's/^REMOTE_DIR="(.*)"$/\1/p' "$ev" | head -1)"
+    local_dir="$(sed -nE 's/^LOCAL_DIR="(.*)"$/\1/p' "$ev" | head -1)"
+    [[ -n "$remote" && -d "$local_dir" ]] || continue
+    filter="$HOME/.config/rclone/protonsync-bisync-filter$sfx.txt"
+    FILTER=(); [[ -f "$filter" ]] && FILTER=(--filter-from "$filter")
+
+    run_copy "download $remote" "$remote" "$local_dir" "${FILTER[@]}"
+    total_down=$(( total_down + RUN_N )); total_err=$(( total_err + RUN_ERR ))
+    run_copy "upload $remote" "$local_dir" "$remote" "${FILTER[@]}" --max-age "${max_age}s"
+    total_up=$(( total_up + RUN_N )); total_err=$(( total_err + RUN_ERR ))
+done
+
+finished="$(date --iso-8601=seconds)"
+state="ok"
+(( total_err > 0 )) && state="degraded"
+(( worst != 0 && worst != 124 && worst != 137 )) && state="degraded"
+if [[ ${#DRY[@]} -eq 0 && "$state" == ok ]]; then
+    echo "$start_epoch" >"$LAST_OK"
+fi
+if [[ ${#DRY[@]} -eq 0 ]]; then
+    cat >"$HEALTH_FILE.tmp" <<JSON
+{
+  "status": "$state",
+  "updated": "$finished",
+  "started": "$started",
+  "downloaded": $total_down,
+  "uploaded": $total_up,
+  "errors": $total_err
+}
+JSON
+    mv "$HEALTH_FILE.tmp" "$HEALTH_FILE"
+fi
+printf '=== done %s: downloaded %s, uploaded %s, errors %s ===\n' \
+    "$finished" "$total_down" "$total_up" "$total_err" >>"$LOG_FILE"

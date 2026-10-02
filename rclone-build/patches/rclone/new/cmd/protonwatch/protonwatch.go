@@ -559,6 +559,9 @@ func (w *eventWatcher) poll(ctx context.Context) error {
 		w.writeHealth("ok", "rebuilt index after Proton event refresh")
 		return nil
 	}
+	if batch.Skipped > 0 {
+		fs.Logf(w.fsrc, "Skipped %d Proton event(s) whose parent folder no longer exists", batch.Skipped)
+	}
 	if len(batch.Changes) == 0 {
 		w.state.EventID = batch.EventID
 		if err := w.saveState(); err != nil {
